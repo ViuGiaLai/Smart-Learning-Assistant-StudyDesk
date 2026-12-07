@@ -21,7 +21,7 @@ import { FanIcon } from "../components/FanIcon";
 import { LightIcon } from "../components/LightIcon";
 import { useDeviceStream } from "../hooks/useDeviceStream";
 import type { RootStackParamList } from "../navigation/types";
-import { useDeviceStore } from "../store/deviceStore";
+import { outputKey, useDeviceStore } from "../store/deviceStore";
 import { palette, spacing } from "../theme";
 import { confirmAction } from "../utils/dialog";
 import { relativeTime } from "../utils/format";
@@ -112,7 +112,8 @@ export default function DeviceScreen({ navigation, route }: Props) {
   const fanStates = useDeviceStore((state) => state.fanStates);
   const setFanState = useDeviceStore((state) => state.setFanState);
   const ledStates = useDeviceStore((state) => state.ledStates);
-  const setLedState = useDeviceStore((state) => state.setLedState);
+  const toggleOutput = useDeviceStore((state) => state.toggleOutput);
+  const outputControls = useDeviceStore((state) => state.outputControls);
 
   const selected = devices.find((device) => device.id === selectedId) ?? null;
 
@@ -125,9 +126,7 @@ export default function DeviceScreen({ navigation, route }: Props) {
   );
   const [savingSettings, setSavingSettings] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [ledBusy, setLedBusy] = useState(false);
-  const [fanBusy, setFanBusy] = useState(false);
-  const { latest: liveReading } = useDeviceStream(selectedId);
+  const { latest: liveReading, status: liveStatus } = useDeviceStream(selectedId);
   const [latestReading, setLatestReading] = useState<SensorReading | null>(null);
   const [message, setMessage] = useState<string | null>(null);
 
@@ -152,7 +151,10 @@ export default function DeviceScreen({ navigation, route }: Props) {
     api
       .latestReading(selected.id)
       .then((reading) => {
-        if (!cancelled) setLatestReading(reading);
+        if (!cancelled) {
+          setLatestReading(reading);
+          if (reading) useDeviceStore.getState().reconcileOutputs(selected.id, reading, true);
+        }
       })
       .catch(() => {
         if (!cancelled) setLatestReading(null);
@@ -256,13 +258,15 @@ export default function DeviceScreen({ navigation, route }: Props) {
     latestLux !== null &&
     latestLux < lightMinLux;
   const ledManual = selected ? ledStates[selected.id] : undefined;
-  const ledOn = (currentReading?.led_on !== undefined ? currentReading.led_on : ledManual) ?? ledAutoActive;
+  const ledOn = ledManual ?? currentReading?.led_on ?? ledAutoActive;
+  const ledControl = selected ? outputControls[outputKey(selected.id, "led")] : undefined;
   const fanAutoActive =
     Boolean(selected?.settings.fan_auto) &&
     latestTemperature !== null &&
     latestTemperature > temperatureMax;
   const fanManual = selected ? fanStates[selected.id] : undefined;
-  const fanOn = (currentReading?.fan_on !== undefined ? currentReading.fan_on : fanManual) ?? fanAutoActive;
+  const fanOn = fanManual ?? currentReading?.fan_on ?? fanAutoActive;
+  const fanControl = selected ? outputControls[outputKey(selected.id, "fan")] : undefined;
   const fanControlledByAuto = fanManual === undefined && fanAutoActive;
 
   const [isFanAuto, setIsFanAuto] = useState<boolean>(
@@ -288,41 +292,13 @@ export default function DeviceScreen({ navigation, route }: Props) {
   };
 
   const toggleFan = async () => {
-    if (!selected || fanBusy) return;
-    const next = !fanOn;
-    setFanBusy(true);
-    try {
-      const result = await api.sendCommand(selected.id, "set_fan", next);
-      if (result.delivered) {
-        setFanState(selected.id, next);
-        setMessage(next ? "Đã bật quạt." : "Đã tắt quạt.");
-      } else {
-        setMessage("MQTT chưa kết nối — lệnh chưa được gửi tới thiết bị.");
-      }
-    } catch (error) {
-      setMessage(messageOf(error));
-    } finally {
-      setFanBusy(false);
-    }
+    if (!selected) return;
+    await toggleOutput(selected.id, "fan", fanOn);
   };
 
   const toggleLed = async () => {
-    if (!selected || ledBusy) return;
-    const next = !ledOn;
-    setLedBusy(true);
-    try {
-      const result = await api.sendCommand(selected.id, "set_led", next);
-      if (result.delivered) {
-        setLedState(selected.id, next);
-        setMessage(next ? "Đã bật đèn bàn học." : "Đã tắt đèn bàn học.");
-      } else {
-        setMessage("MQTT chưa kết nối — lệnh chưa được gửi tới thiết bị.");
-      }
-    } catch (error) {
-      setMessage(messageOf(error));
-    } finally {
-      setLedBusy(false);
-    }
+    if (!selected) return;
+    await toggleOutput(selected.id, "led", ledOn);
   };
 
   const removeDevice = (device: Device) => {
@@ -436,10 +412,10 @@ export default function DeviceScreen({ navigation, route }: Props) {
                       {selected.name}
                     </Text>
                     <Text variant="bodySmall" style={styles.muted}>
-                      {selected.device_code} · cập nhật {relativeTime(selected.last_seen_at)}
+                      {selected.device_code} · cập nhật {relativeTime(currentReading?.received_at ?? selected.last_seen_at)}
                     </Text>
                   </View>
-                  <StatusPill online={selected.status === "online"} />
+                  <StatusPill online={(liveStatus ?? selected.status) === "online"} />
                 </View>
 
                 {/* Thanh điều khiển nhanh: Đèn · Quạt · Còi */}
@@ -455,15 +431,13 @@ export default function DeviceScreen({ navigation, route }: Props) {
                         />
                       )}
                       compact
-                      loading={ledBusy}
-                      disabled={ledBusy}
                       accessibilityLabel={ledOn ? "Tắt đèn bàn học" : "Bật đèn bàn học"}
                       onPress={() => void toggleLed()}
                     >
                       {ledOn ? "Tắt đèn" : "Bật đèn"}
                     </Button>
                     <Text variant="labelSmall" style={styles.controlState}>
-                      {ledOn ? "Đèn đang bật" : "Đèn đang tắt"}
+                      {ledControl?.pending ? null : ledControl?.error ?? (ledOn ? "Đèn đang bật" : "Đèn đang tắt")}
                     </Text>
                   </View>
                   <View style={styles.controlItem}>
@@ -471,21 +445,19 @@ export default function DeviceScreen({ navigation, route }: Props) {
                       mode={fanOn ? "contained" : "outlined"}
                       icon={fanOn ? "fan" : "fan-off"}
                       compact
-                      loading={fanBusy}
-                      disabled={fanBusy}
                       accessibilityLabel={fanOn ? "Tắt quạt" : "Bật quạt"}
                       onPress={() => void toggleFan()}
                     >
                       {fanOn ? "Tắt quạt" : "Bật quạt"}
                     </Button>
                     <Text variant="labelSmall" style={styles.controlState}>
-                      {fanManual === undefined
+                      {fanControl?.pending ? null : fanControl?.error ?? (fanManual === undefined
                         ? fanOn
                           ? "Quạt tự động"
                           : "Quạt tắt"
                         : fanOn
                           ? "Quạt thủ công"
-                          : "Quạt tắt"}
+                          : "Quạt tắt")}
                     </Text>
                   </View>
                   <View style={styles.controlItem}>
@@ -525,7 +497,7 @@ export default function DeviceScreen({ navigation, route }: Props) {
                       { color: fanOn ? palette.primary : palette.muted },
                     ]}
                   >
-                    {fanOn ? "Đang bật" : "Đang tắt"}
+                    {fanControl?.pending ? null : fanControl?.error ? "Chưa xác nhận" : fanOn ? "Đang bật" : "Đang tắt"}
                   </Text>
                 </View>
 
@@ -634,19 +606,17 @@ export default function DeviceScreen({ navigation, route }: Props) {
                       mode={fanOn ? "contained" : "outlined"}
                       icon={fanOn ? "fan" : "fan-off"}
                       compact
-                      loading={fanBusy}
-                      disabled={fanBusy}
                       accessibilityLabel={fanOn ? "Tắt quạt" : "Bật quạt"}
                       onPress={() => void toggleFan()}
                     >
                       {fanOn ? "Tắt quạt" : "Bật quạt"}
                     </Button>
                     <Text variant="bodySmall" style={styles.muted}>
-                      {fanManual === undefined
+                      {fanControl?.pending ? null : fanControl?.error ?? (fanManual === undefined
                         ? "Quạt đang tắt. Nhấn Bật quạt để chạy."
                         : fanOn
                           ? "Quạt đang bật thủ công."
-                          : "Quạt đang tắt thủ công."}
+                          : "Quạt đang tắt thủ công.")}
                     </Text>
                     <Text variant="bodySmall" style={styles.muted}>
                       Chuyển sang Tự động để quạt chạy theo nhiệt độ.

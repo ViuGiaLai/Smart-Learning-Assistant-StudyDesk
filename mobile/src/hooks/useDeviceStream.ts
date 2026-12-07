@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { WS_URL } from "../api/config";
+import { api } from "../api/client";
 import { session } from "../api/session";
 import type { Alert, SensorReading, StreamEvent } from "../api/types";
 import { useDeviceStore } from "../store/deviceStore";
@@ -25,10 +26,29 @@ export function useDeviceStream(deviceId: string | null): StreamState {
   const socketRef = useRef<WebSocket | null>(null);
 
   useEffect(() => {
+    setLatest(null);
+    setStatus(null);
+    setAlerts([]);
     if (!deviceId) return;
     let stopped = false;
     let attempt = 0;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let polling = false;
+    const poll = async () => {
+      if (stopped || polling || socketRef.current?.readyState === WebSocket.OPEN) return;
+      polling = true;
+      try {
+        const reading = await api.latestReading(deviceId);
+        if (!stopped && reading) {
+          setLatest(reading);
+          useDeviceStore.getState().reconcileOutputs(deviceId, reading);
+        }
+      } catch {
+        // Keep the last reported state; never invent a successful command.
+      } finally {
+        polling = false;
+      }
+    };
 
     const connect = () => {
       const token = session.getAccess();
@@ -45,28 +65,19 @@ export function useDeviceStream(deviceId: string | null): StreamState {
       };
 
       socket.onmessage = (event) => {
+        if (stopped) return;
         try {
           const payload = JSON.parse(String(event.data)) as StreamEvent;
           if (payload.event === "snapshot") {
             setStatus(payload.data.status);
             if (payload.data.latest_reading) {
               setLatest(payload.data.latest_reading);
-              if (typeof payload.data.latest_reading.fan_on === "boolean") {
-                useDeviceStore.getState().setFanState(deviceId, payload.data.latest_reading.fan_on);
-              }
-              if (typeof payload.data.latest_reading.led_on === "boolean") {
-                useDeviceStore.getState().setLedState(deviceId, payload.data.latest_reading.led_on);
-              }
+              useDeviceStore.getState().reconcileOutputs(deviceId, payload.data.latest_reading, true);
             }
           } else if (payload.event === "telemetry") {
             setStatus("online");
             setLatest(payload.data);
-            if (typeof payload.data.fan_on === "boolean") {
-              useDeviceStore.getState().setFanState(deviceId, payload.data.fan_on);
-            }
-            if (typeof payload.data.led_on === "boolean") {
-              useDeviceStore.getState().setLedState(deviceId, payload.data.led_on);
-            }
+            useDeviceStore.getState().reconcileOutputs(deviceId, payload.data);
           } else if (payload.event === "alert") {
             setAlerts((current) => [payload.data, ...current].slice(0, 5));
           } else if (payload.event === "device_status") {
@@ -92,6 +103,8 @@ export function useDeviceStream(deviceId: string | null): StreamState {
     };
 
     connect();
+    void poll();
+    const pollTimer = setInterval(() => void poll(), 3000);
     const ping = setInterval(() => {
       if (socketRef.current?.readyState === WebSocket.OPEN) {
         socketRef.current.send("ping");
@@ -101,6 +114,7 @@ export function useDeviceStream(deviceId: string | null): StreamState {
     return () => {
       stopped = true;
       clearInterval(ping);
+      clearInterval(pollTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       socketRef.current?.close();
       socketRef.current = null;
